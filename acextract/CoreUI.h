@@ -100,6 +100,7 @@ typedef NS_ENUM(NSInteger, CUIMemoryClass) {
 
 - (CUIGraphicalClass)themeGraphicsClass;
 - (CUIMemoryClass)themeMemoryClass;
+- (NSInteger)themeDisplayGamut;
 
 @end
 
@@ -133,6 +134,7 @@ typedef NS_ENUM(NSInteger, CUIMemoryClass) {
 @property(readonly, nonatomic) BOOL representsOnDemandContent;
 - (nonnull CUIRenditionKey *)renditionKey;
 - (nonnull NSString *)renditionName;
+- (nullable NSString *)appearance;
 - (nonnull CUIThemeRendition *)_rendition;
 
 @end

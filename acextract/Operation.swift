@@ -54,6 +54,9 @@ enum ExtractOperationError: Error {
     case RenditionMissingData
     case CannotSaveImage
     case CannotCreatePDFDocument
+    case InvalidMetadata(String)
+    case OutputNotEmpty
+    case UnsafePath(String)
 }
 
 struct ExtractOperation: Operation {
@@ -68,26 +71,85 @@ struct ExtractOperation: Operation {
 
     // MARK: Methods
     func read(catalog: AssetsCatalog) throws {
-        // Create output folder if needed
         try checkAndCreateFolder()
-        var appStoreIcons: [String] = []
-        // For every image set and every named image.
+        // A complete manifest is written only after every rendition was exported.
+        // assetutil supplies named colors that imagesWithName does not enumerate.
+        let metadata = try catalogMetadata(path: catalog.filePath)
+        var exported: [[String: Any]] = []
+        var paths = Set<String>()
         for imageSet in catalog.imageSets {
             for namedImage in imageSet.namedImages {
-                // Save image to file with recursive folder structure support
-                extractNamedImage(namedImage: namedImage, imageSetName: imageSet.name)
-                if namedImage.acIsAppStoreIcon {
-                    appStoreIcons.append("\(imageSet.name)/\(namedImage.acImageName)")
+                var relative = namedImage.acImageName
+                if paths.contains(relative.lowercased()) {
+                    let url = URL(fileURLWithPath: relative)
+                    relative = String(relative.dropLast(url.pathExtension.count + 1))
+                        + "~variant-\(exported.count)." + url.pathExtension
                 }
+                guard paths.insert(relative.lowercased()).inserted else {
+                    throw ExtractOperationError.UnsafePath(relative)
+                }
+                try extractNamedImage(namedImage: namedImage, relativePath: relative)
+                var entry: [String: Any] = [
+                    "name": imageSet.name, "file": relative,
+                    "appearance": namedImage.acAppearance,
+                    "idiom": namedImage.idiom().rawValue, "scale": namedImage.scale,
+                    "renditionName": namedImage.renditionName(),
+                    "templateMode": namedImage.templateRenderingMode.rawValue,
+                    "isPDF": namedImage.acIsPDF,
+                    "isAppIcon": namedImage.acIsAppStoreIcon,
+                    "pixelWidth": namedImage.acPixelSize.width,
+                    "pixelHeight": namedImage.acPixelSize.height,
+                    "widthClass": namedImage.sizeClassHorizontal().rawValue,
+                    "heightClass": namedImage.sizeClassVertical().rawValue,
+                    "subtype": namedImage.subtype().rawValue,
+                    "memoryClass": namedImage.memoryClass().rawValue,
+                    "graphicsClass": namedImage.graphicsClass().rawValue,
+                    "displayGamut": namedImage.renditionKey().themeDisplayGamut()
+                ]
+                if namedImage.hasAlignmentInformation {
+                    let e = namedImage.alignmentEdgeInsets
+                    entry["alignmentInsets"] = ["top": e.top, "bottom": e.bottom,
+                                                 "left": e.left, "right": e.right]
+                }
+                if namedImage.hasSliceInformation,
+                   let slice = namedImage._rendition().sliceInformation() {
+                    let e = slice.edgeInsets
+                    entry["slice"] = [
+                        "type": slice.renditionType.rawValue,
+                        "mode": namedImage.resizingMode.rawValue,
+                        "insets": ["top": e.top, "bottom": e.bottom,
+                                   "left": e.left, "right": e.right],
+                        "width": slice.destinationRect.width,
+                        "height": slice.destinationRect.height
+                    ]
+                }
+                exported.append(entry)
             }
         }
-        if appStoreIcons.isEmpty {
-            print("❌ App Store icon: not found")
-        } else {
-            for path in appStoreIcons {
-                print("✅ App Store icon: \(path)")
-            }
+        let manifest: [String: Any] = ["formatVersion": 1, "images": exported,
+                                      "catalog": metadata]
+        let data = try JSONSerialization.data(withJSONObject: manifest,
+                                              options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: URL(fileURLWithPath: outputPath)
+            .appendingPathComponent("asset-manifest.json"), options: .atomic)
+        print("Exported \(exported.count) image renditions with appearance metadata.")
+    }
+
+    private func catalogMetadata(path: String) throws -> [[String: Any]] {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        task.arguments = ["assetutil", "--info", path]
+        let output = Pipe()
+        task.standardOutput = output
+        task.standardError = FileHandle.standardError
+        try task.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0,
+              let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            throw ExtractOperationError.InvalidMetadata("assetutil --info failed")
         }
+        return rows
     }
 
     // MARK: Private methods
@@ -106,7 +168,9 @@ struct ExtractOperation: Operation {
             if !isDirectory.boolValue {
                 throw ExtractOperationError.OutputPathIsNotDirectory
             }
-            // Directory already exists, nothing to do
+            guard try FileManager.default.contentsOfDirectory(atPath: outputPath).isEmpty else {
+                throw ExtractOperationError.OutputNotEmpty
+            }
         } else {
             // Path doesn't exist, create directory
             try FileManager.default.createDirectory(atPath: outputPath, withIntermediateDirectories: true, attributes: nil)
@@ -119,52 +183,20 @@ struct ExtractOperation: Operation {
      - parameter namedImage: Named image to save.
      - parameter imageSetName: Name of the image set (may contain path separators).
      */
-    private func extractNamedImage(namedImage: CUINamedImage, imageSetName: String) {
-        // Create folder structure based on image set name
-        let folderPath = createFolderStructure(for: imageSetName)
-        // Get the filename without path - extract the last component from acImageName
-        let fullImageName = namedImage.acImageName
-        let fileName = (fullImageName as NSString).lastPathComponent
-        let filePath = (folderPath as NSString).appendingPathComponent(fileName)
-        print("Extracting: \(imageSetName)/\(fileName)\(namedImage.acAppStoreMarker)", terminator: "")
-        do {
-            try namedImage.acSaveAtPath(filePath: filePath)
-            print(" \(escapeSeq+boldSeq)OK\(escapeSeq+resetSeq)")
-        } catch {
-            print(" \(escapeSeq+boldSeq)\(escapeSeq+redColorSeq)FAILED\(escapeSeq+resetSeq) \(error)")
+    private func extractNamedImage(namedImage: CUINamedImage, relativePath: String) throws {
+        let parts = relativePath.components(separatedBy: "/")
+        guard !relativePath.hasPrefix("/"),
+              !parts.contains(".."), !parts.contains("."), !parts.contains("") else {
+            throw ExtractOperationError.UnsafePath(relativePath)
         }
-    }
-
-    /**
-     Create folder structure based on image set name.
-
-     - parameter imageSetName: Name of the image set (may contain path separators).
-     - returns: Full path to the folder where the image should be saved.
-     */
-    private func createFolderStructure(for imageSetName: String) -> String {
-        // Split the image set name by path separators to create folder structure
-        let pathComponents = imageSetName.components(separatedBy: "/")
-
-        if pathComponents.count > 1 {
-            // Create nested folder structure
-            // For paths like "Shortcuts/SavedMessages/Shortcuts/SavedMessages",
-            // we want to create folder "Shortcuts/SavedMessages/Shortcuts/"
-            // and save file "SavedMessages@2x.png" in it
-            let folderComponents = pathComponents.dropLast() // Remove the last component (filename)
-            let folderPath = (outputPath as NSString).appendingPathComponent(folderComponents.joined(separator: "/"))
-
-            // Create the directory structure
-            do {
-                try FileManager.default.createDirectory(atPath: folderPath, withIntermediateDirectories: true, attributes: nil)
-            } catch {
-                print("DEBUG: Failed to create directory \(folderPath): \(error)")
-            }
-
-            return folderPath
-        } else {
-            // No nested structure, use output path directly
-            return outputPath
+        let destination = URL(fileURLWithPath: outputPath).appendingPathComponent(relativePath)
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            throw ExtractOperationError.UnsafePath(relativePath)
         }
+        try namedImage.acSaveAtPath(filePath: destination.path)
+        print("Extracting: \(relativePath) OK")
     }
 }
 

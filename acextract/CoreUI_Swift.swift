@@ -439,6 +439,11 @@ extension CUINamedImage {
         return "png"
     }
 
+    var acAppearance: String {
+        guard responds(to: NSSelectorFromString("appearance")) else { return "UIAppearanceAny" }
+        return appearance() ?? "UIAppearanceAny"
+    }
+
     var acImageName: String {
         // image size
 //        let width = self.size.width
@@ -468,6 +473,10 @@ extension CUINamedImage {
 
         //  AppIcon76x76@2x~ipad.png
         // Icon-Production-Tint-1024x1024_Normal_11024x1024.png
-        return "\(name)\(graphics)\(memory)\(sizeClassSuffix)\(subtype)\(scale).\(fileExtension)"
+        let gamut = renditionKey().themeDisplayGamut()
+        let gamutSuffix = gamut == 0 ? "" : "~gamut\(gamut)"
+        let appearanceSuffix = acAppearance == "UIAppearanceAny" ? "" : "~\(acAppearance)"
+        let idiomSuffix = idiom().rawValue == 0 ? "" : "~idiom\(idiom().rawValue)"
+        return "\(name)\(graphics)\(memory)\(sizeClassSuffix)\(subtype)\(gamutSuffix)\(appearanceSuffix)\(idiomSuffix)\(scale).\(fileExtension)"
     }
 }
