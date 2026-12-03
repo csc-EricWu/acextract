@@ -55,7 +55,6 @@ enum ExtractOperationError: Error {
     case CannotSaveImage
     case CannotCreatePDFDocument
     case InvalidMetadata(String)
-    case OutputNotEmpty
     case UnsafePath(String)
 }
 
@@ -72,10 +71,11 @@ struct ExtractOperation: Operation {
     // MARK: Methods
     func read(catalog: AssetsCatalog) throws {
         try checkAndCreateFolder()
-        // A complete manifest is written only after every rendition was exported.
+        // Keep successful exports and per-image failures separate in the manifest.
         // assetutil supplies named colors that imagesWithName does not enumerate.
         let metadata = try catalogMetadata(path: catalog.filePath)
         var exported: [[String: Any]] = []
+        var skipped: [[String: Any]] = []
         var paths = Set<String>()
         for imageSet in catalog.imageSets {
             for namedImage in imageSet.namedImages {
@@ -83,12 +83,22 @@ struct ExtractOperation: Operation {
                 if paths.contains(relative.lowercased()) {
                     let url = URL(fileURLWithPath: relative)
                     relative = String(relative.dropLast(url.pathExtension.count + 1))
-                        + "~variant-\(exported.count)." + url.pathExtension
+                        + "~variant-\(paths.count)." + url.pathExtension
                 }
                 guard paths.insert(relative.lowercased()).inserted else {
                     throw ExtractOperationError.UnsafePath(relative)
                 }
-                try extractNamedImage(namedImage: namedImage, relativePath: relative)
+                do {
+                    try extractNamedImage(namedImage: namedImage, relativePath: relative)
+                } catch {
+                    print("Extracting: \(relative) \(escapeSeq+boldSeq)\(escapeSeq+redColorSeq)FAILED\(escapeSeq+resetSeq) \(error)")
+                    skipped.append([
+                        "name": imageSet.name, "file": relative,
+                        "renditionName": namedImage.renditionName(),
+                        "reason": "export-failed", "error": String(describing: error)
+                    ])
+                    continue
+                }
                 var entry: [String: Any] = [
                     "name": imageSet.name, "file": relative,
                     "appearance": namedImage.acAppearance,
@@ -126,8 +136,9 @@ struct ExtractOperation: Operation {
                 exported.append(entry)
             }
         }
-        let manifest: [String: Any] = ["formatVersion": 1, "images": exported,
+        var manifest: [String: Any] = ["formatVersion": 1, "images": exported,
                                       "catalog": metadata]
+        if !skipped.isEmpty { manifest["skippedImages"] = skipped }
         let data = try JSONSerialization.data(withJSONObject: manifest,
                                               options: [.prettyPrinted, .sortedKeys])
         try data.write(to: URL(fileURLWithPath: outputPath)
@@ -168,9 +179,6 @@ struct ExtractOperation: Operation {
             if !isDirectory.boolValue {
                 throw ExtractOperationError.OutputPathIsNotDirectory
             }
-            guard try FileManager.default.contentsOfDirectory(atPath: outputPath).isEmpty else {
-                throw ExtractOperationError.OutputNotEmpty
-            }
         } else {
             // Path doesn't exist, create directory
             try FileManager.default.createDirectory(atPath: outputPath, withIntermediateDirectories: true, attributes: nil)
@@ -192,11 +200,8 @@ struct ExtractOperation: Operation {
         let destination = URL(fileURLWithPath: outputPath).appendingPathComponent(relativePath)
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
-        guard !FileManager.default.fileExists(atPath: destination.path) else {
-            throw ExtractOperationError.UnsafePath(relativePath)
-        }
         try namedImage.acSaveAtPath(filePath: destination.path)
-        print("Extracting: \(relativePath) OK")
+        print("Extracting: \(relativePath) \(escapeSeq+boldSeq)OK\(escapeSeq+resetSeq)")
     }
 }
 
@@ -219,16 +224,15 @@ private extension CUINamedImage {
     }
 
     func acSaveImage(filePath: String) throws {
-        let filePathURL = NSURL(fileURLWithPath: filePath)
-
         // Check if we have image data
         guard let cgImage = self._rendition().unslicedImage()?.takeUnretainedValue() else {
             print("DEBUG: No unsliced image data available for \(filePath)")
             throw ExtractOperationError.CannotSaveImage
         }
 
-        // Check if we can create destination
-        guard let cgDestination = CGImageDestinationCreateWithURL(filePathURL, UTType.png.identifier as CFString, 1, nil) else {
+        // Encode before touching disk so failed images leave no partial PNGs.
+        let data = NSMutableData()
+        guard let cgDestination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
             print("DEBUG: Cannot create image destination for \(filePath)")
             throw ExtractOperationError.CannotSaveImage
         }
@@ -239,6 +243,7 @@ private extension CUINamedImage {
             print("DEBUG: Cannot finalize image destination for \(filePath)")
             throw ExtractOperationError.CannotSaveImage
         }
+        try (data as Data).write(to: URL(fileURLWithPath: filePath), options: .atomic)
     }
 
     func acSavePDF(filePath: String) throws {
